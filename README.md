@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/6f75b294-a36f-46a9-bec0-5300464d27a5
+
 # Burn Rate 🔥
 
 **Find out where your salary goes.** A privacy-first expense tracker for India that logs every UPI, card and ATM payment by reading your bank SMS and payment notifications on the phone itself. There's no bank login, no account aggregator and no server.
