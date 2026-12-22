@@ -25,6 +25,8 @@ const IGNORE = [
   /\bmandate\b.*\b(?:created|registered|set up)\b/i,
   /\bstatement\b.*\bgenerated\b/i,
   /\bamount .* blocked\b/i,
+  // Upcoming auto-debits and reminders: nothing has left the account yet.
+  /\b(?:scheduled|due|set) (?:to be|for) (?:debit|deduct|charg)|\bwill be auto-?debited|\breminder\b|\bupcoming\b/i,
 ];
 
 const DEBIT_WORDS =
@@ -84,7 +86,7 @@ function findAmount(text: string): number | null {
     if (n > 0) return n;
   }
   // SBI style: "debited by 250.0" / "credited by 1000"
-  const sbi = text.match(/(?:debited|credited)\s+(?:by|for|with)\s+([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i);
+  const sbi = text.match(/(?:debited|credited)\s+(?:by|for|with)\s+([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?!\s*(?:reward\s+)?(?:points?|pts|coins?|miles)\b)/i);
   if (sbi) return toNumber(sbi[1]);
   return null;
 }
@@ -181,25 +183,77 @@ export function isPersonalSender(sender: string): boolean {
   return /^\+?\d{10,13}$/.test(sender.replace(/[\s-]/g, ''));
 }
 
+// ---------- is this a real bank / payment-app transaction? ----------
+
+/** A masked account or card number: "A/c XX1234", "Acct *123", "Card ending 4455", "AC X1111". */
+const ACCOUNT_MASK =
+  /\b(?:a\/?c|acct|account|card|ac)\b[^.¦]{0,25}?(?:[x*]+\s*\d{3,6}\b|ending\s*(?:with|in)?\s*\d{3,6}\b|no\.?\s*[x*]*\d{3,6}\b)|\b[x*]{2,}\d{3,6}\b/i;
+
+/** India's DLT sender codes: "VM-HDFCBK-S". The last letter marks the kind; P = promotional. */
+const DLT_HEADER = /^(?:[A-Z]{2}-)?([A-Z0-9]{3,9})(?:-([A-Z]))?$/i;
+
+/** Rupees aren't the only thing that gets "debited": reward points, coins, miles. */
+const NON_RUPEE_UNIT = '(?:reward\\s+)?(?:points?|pts|coins?|supercoins?|neucoins?|miles|gems|stars)';
+const NON_RUPEE = new RegExp(
+  `\\d[\\d,]*\\s*${NON_RUPEE_UNIT}\\b[^.¦]{0,40}\\b(?:debited|credited|redeemed|deducted|added|used|transferred|expir)|` +
+    `\\b(?:debited|credited|redeemed|deducted|added|used)\\b[^.¦]{0,30}?\\d[\\d,]*\\s*${NON_RUPEE_UNIT}\\b`,
+  'i',
+);
+
+/** Marketing language. Real alerts don't sell; an upsell tail on a real alert is let through by its account number. */
+const PROMO =
+  /\b(?:offers?|deals?|discount|coupon|promo ?code|use code|vouchers?|cashback (?:offer|up ?to|on)|get (?:up ?to |flat )?(?:rs\.?|inr|₹)\s*\d|(?:flat|up ?to|upto|worth|save|win|extra)\s*(?:rs\.?|inr|₹)\s*\d|t\s*&\s*c|tnc|hurry|limited (?:time|period)|last (?:day|chance)|expir(?:es|ing)|shop now|order now|book now|buy now|grab|unlock|lucky|winners?|you(?:'ve| have)? won|congratulations|bonus|jackpot|free)\b|\d+\s*%\s*off\b/i;
+
+/** Bank, card and bank-app senders: "HDFC Bank", "VM-HDFCBK", "JD-SBIUPI-S", "AX-BOBTXN". */
+export function isBankSender(sender: string): boolean {
+  const s = sender.trim();
+  if (!s) return false;
+  if (BANKS.some(([re]) => re.test(s)) || /\bbank\b/i.test(s)) return true;
+  const entity = s.match(DLT_HEADER)?.[1];
+  return !!entity && /(?:BNK|BANK|BK|BKG|CRD|UPI|TXN|INB)$|^(?:BOB|PNB|SBI|IPPB)/i.test(entity);
+}
+
+export function isPromotionalSender(sender: string): boolean {
+  return DLT_HEADER.exec(sender.trim())?.[2]?.toUpperCase() === 'P' && /-/.test(sender);
+}
+
+/** Where a message came from. 'app' = a notification from an allowlisted bank/UPI app. */
+export type MessageSource = 'sms' | 'chat' | 'app' | 'paste';
+
 /**
- * Signs that a message really comes from a bank/UPI system and not a person:
- * masked account/card numbers, UPI/UTR references, balances, or a bank name.
+ * Why a message is not a bank transaction, or null when it may be one.
+ * A message counts only when it comes from a bank/payment app (or carries a masked account number),
+ * isn't marketing, and moves rupees rather than points.
  */
-const BANK_SIGNAL =
-  /\b(?:a\/c|acct|account|card|ending|upi ref|ref ?no|refno|utr|rrn|txn ?id|avl\.? bal|available balance|vpa)\b|\b[x*]{2,}\d{3,}|\bupi\/|\bbank\b/i;
+export function rejectReason(text: string, sender: string, from: MessageSource): string | null {
+  if (sender && isPersonalSender(sender)) return 'personal';
+  if (isPromotionalSender(sender)) return 'promotional sender';
+  if (IGNORE.some((re) => re.test(text))) return 'not a completed transaction';
+  if (NON_RUPEE.test(text)) return 'points, not rupees';
+  const masked = ACCOUNT_MASK.test(text);
+  if (PROMO.test(text) && !masked) return 'promotion';
+  // The user pasted it on purpose, or it came from a bank/UPI app's own notification.
+  if (from === 'app' || from === 'paste') return null;
+  if (isBankSender(sender) || masked) return null;
+  return 'not from a bank';
+}
+
+/** For cleaning up what older versions logged: only the sender-free text tests. */
+export function looksLikeSpam(raw: string): boolean {
+  const text = raw.replace(/\s*\n\s*/g, ' ¦ ').replace(/[ \t]+/g, ' ').trim();
+  return NON_RUPEE.test(text) || (PROMO.test(text) && !ACCOUNT_MASK.test(text));
+}
 
 export type ParseOptions = {
-  /** For messages read from a chat app's notifications: drop anything without a bank signal. */
-  requireBankSignal?: boolean;
+  /** Default 'sms'. */
+  from?: MessageSource;
 };
 
 export function parseSms(body: string, sender = '', dayKey = '', opts: ParseOptions = {}): ParsedTxn | null {
   // Keep line breaks as a visible separator so multi-line bank SMS don't run fields together.
   const text = body.replace(/\s*\n\s*/g, ' ¦ ').replace(/[ \t]+/g, ' ').trim();
   if (text.length < 15) return null;
-  if (sender && isPersonalSender(sender)) return null;
-  if (IGNORE.some((re) => re.test(text))) return null;
-  if (opts.requireBankSignal && !BANK_SIGNAL.test(text) && !BANKS.some(([re]) => re.test(sender))) return null;
+  if (rejectReason(text, sender, opts.from ?? 'sms')) return null;
 
   const type = detectType(text);
   if (!type) return null;

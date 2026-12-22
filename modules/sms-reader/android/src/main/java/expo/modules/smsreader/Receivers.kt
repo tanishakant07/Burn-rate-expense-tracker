@@ -59,16 +59,52 @@ object QuickParse {
     Regex("\\bto\\s+(?:VPA\\s+)?([A-Za-z0-9][A-Za-z0-9 &'._@*-]{1,30}?)(?=\\s+(?:on|via|ref|upi|txn|successful|successfully)\\b|[,;\\n(]|\\.\\s|$)", RegexOption.IGNORE_CASE),
   )
 
-  private val bankSignal = Regex(
-    "\\b(a/c|acct|account|card|ending|upi ref|ref ?no|refno|utr|rrn|txn ?id|avl\\.? bal|available balance|vpa)\\b|\\b[x*]{2,}\\d{3,}|\\bupi/|\\bbank\\b",
+  // Same rules as rejectReason() in src/lib/parser.ts: a bank/payment-app sender or a masked account,
+  // no marketing, rupees not points.
+  private val accountMask = Regex(
+    "\\b(?:a/?c|acct|account|card|ac)\\b[^.\\n]{0,25}?(?:[x*]+\\s*\\d{3,6}\\b|ending\\s*(?:with|in)?\\s*\\d{3,6}\\b|no\\.?\\s*[x*]*\\d{3,6}\\b)|\\b[x*]{2,}\\d{3,6}\\b",
+    RegexOption.IGNORE_CASE
+  )
+  private const val UNIT = "(?:reward\\s+)?(?:points?|pts|coins?|supercoins?|neucoins?|miles|gems|stars)"
+  private val nonRupee = Regex(
+    "\\d[\\d,]*\\s*$UNIT\\b[^.\\n]{0,40}\\b(?:debited|credited|redeemed|deducted|added|used|transferred|expir)|" +
+      "\\b(?:debited|credited|redeemed|deducted|added|used)\\b[^.\\n]{0,30}?\\d[\\d,]*\\s*$UNIT\\b",
+    RegexOption.IGNORE_CASE
+  )
+  private val promo = Regex(
+    "\\b(?:offers?|deals?|discount|coupon|promo ?code|use code|vouchers?|cashback (?:offer|up ?to|on)|get (?:up ?to |flat )?(?:rs\\.?|inr|₹)\\s*\\d|(?:flat|up ?to|upto|worth|save|win|extra)\\s*(?:rs\\.?|inr|₹)\\s*\\d|t\\s*&\\s*c|tnc|hurry|limited (?:time|period)|last (?:day|chance)|expir(?:es|ing)|shop now|order now|book now|buy now|grab|unlock|lucky|winners?|you(?:'ve| have)? won|congratulations|bonus|jackpot|free)\\b|\\d+\\s*%\\s*off\\b",
+    RegexOption.IGNORE_CASE
+  )
+  private val reminder = Regex(
+    "\\b(?:scheduled|due|set) (?:to be|for) (?:debit|deduct|charg)|\\bwill be auto-?debited|\\breminder\\b|\\bupcoming\\b",
+    RegexOption.IGNORE_CASE
+  )
+  private val dlt = Regex("^(?:[A-Z]{2}-)?([A-Z0-9]{3,9})(?:-([A-Z]))?$", RegexOption.IGNORE_CASE)
+  private val bankName = Regex(
+    "hdfc|icici|\\bsbi|state bank|axis|kotak|yes ?bank|yesbnk|idfc|indus|\\bpnb|punjab national|bank of baroda|bobank|canara|canbnk|union ?b|federal|fedbnk|aubank|au small|rbl|paytm|pytm|jupiter|fi\\.money|slice|onecard|amex|american express|stanchart|scbank|hsbc|citi|indbnk|boiind|\\bbank\\b",
     RegexOption.IGNORE_CASE
   )
 
-  /** [requireBankSignal]: for chat apps, so a friend's "sent Rs 500" message never counts. */
-  fun debit(sender: String, body: String, requireBankSignal: Boolean = false): Pair<Double, String>? {
+  fun isBankSender(sender: String): Boolean {
+    val s = sender.trim()
+    if (s.isEmpty()) return false
+    if (bankName.containsMatchIn(s)) return true
+    val entity = dlt.matchEntire(s)?.groupValues?.get(1) ?: return false
+    return Regex("(?:BNK|BANK|BK|BKG|CRD|UPI|TXN|INB)$|^(?:BOB|PNB|SBI|IPPB)", RegexOption.IGNORE_CASE).containsMatchIn(entity)
+  }
+
+  private fun isPromotionalSender(sender: String): Boolean =
+    sender.contains('-') && dlt.matchEntire(sender.trim())?.groupValues?.get(2)?.uppercase() == "P"
+
+  /** [trusted]: the alert came from an allowlisted bank/UPI app itself, not from SMS or a chat app. */
+  fun debit(sender: String, body: String, trusted: Boolean = false): Pair<Double, String>? {
     if (Regex("^\\+?\\d{10,13}$").matches(sender.replace(" ", ""))) return null
-    if (ignore.containsMatchIn(body)) return null
-    if (requireBankSignal && !bankSignal.containsMatchIn(body) && !bankSignal.containsMatchIn(sender)) return null
+    if (isPromotionalSender(sender)) return null
+    if (ignore.containsMatchIn(body) || reminder.containsMatchIn(body)) return null
+    if (nonRupee.containsMatchIn(body)) return null
+    val masked = accountMask.containsMatchIn(body)
+    if (promo.containsMatchIn(body) && !masked) return null
+    if (!trusted && !masked && !isBankSender(sender)) return null
     if (Regex("\\b(paid|sent|transferred) you\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) return null
     val d = debit.find(body)?.range?.first ?: return null
     val c = credit.find(body)?.range?.first

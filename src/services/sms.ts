@@ -41,9 +41,9 @@ export async function requestSmsPermission(): Promise<boolean> {
 
 function ingestMessage(m: SmsMessage): boolean {
   const fromNotif = m.kind === 'notif';
-  return (
-    ingestSms(m.body, m.address, m.date, fromNotif ? 'notif' : 'sms', { requireBankSignal: !!m.chat }).status === 'added'
-  );
+  // A chat app (Google Messages) shows anyone's texts, so it is judged like an SMS; a bank/UPI app's own alert is trusted.
+  const from = fromNotif ? (m.chat ? 'chat' : 'app') : 'sms';
+  return ingestSms(m.body, m.address, m.date, fromNotif ? 'notif' : 'sms', { from }).status === 'added';
 }
 
 /**

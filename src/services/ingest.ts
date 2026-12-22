@@ -36,7 +36,7 @@ export function ingestMany(text: string, source: Source): { added: Txn[]; duplic
   const out = { added: [] as Txn[], duplicates: 0, ignored: 0 };
   const now = Date.now();
   for (const c of chunks) {
-    const r = ingestSms(c, '', now, source);
+    const r = ingestSms(c, '', now, source, { from: 'paste' });
     if (r.status === 'added') out.added.push(r.txn);
     else if (r.status === 'duplicate') out.duplicates++;
     else out.ignored++;

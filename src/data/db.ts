@@ -1,6 +1,6 @@
 import * as SQLite from 'expo-sqlite';
 import type { CategoryId } from '@/lib/categories.ts';
-import type { TxnType } from '@/lib/parser.ts';
+import { looksLikeSpam, type TxnType } from '@/lib/parser.ts';
 
 export type Source = 'sms' | 'notif' | 'manual' | 'shortcut' | 'paste';
 
@@ -44,7 +44,29 @@ CREATE TABLE IF NOT EXISTS txns (
 CREATE INDEX IF NOT EXISTS txns_ts ON txns(ts);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS merchant_rules (merchant TEXT PRIMARY KEY, category TEXT NOT NULL, excluded INTEGER NOT NULL DEFAULT 0);
+-- Auto-imported payments the user deleted. Kept so the next inbox re-read doesn't bring them back.
+CREATE TABLE IF NOT EXISTS dismissed (hash TEXT, raw TEXT, amount REAL NOT NULL, type TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS dismissed_hash ON dismissed(hash);
 `);
+
+// The amount as the bank reported it, before the user edited it: duplicates are matched on this.
+if (!db.getAllSync<{ name: string }>('PRAGMA table_info(txns)').some((c) => c.name === 'orig_amount')) {
+  db.execSync('ALTER TABLE txns ADD COLUMN orig_amount REAL');
+}
+
+// Older versions logged reward-point and promo SMS as spends. Remove those once, leaving anything the user
+// added or edited (a note) alone.
+if (!db.getFirstSync(`SELECT 1 FROM kv WHERE k = 'cleanup.spam.v1'`)) {
+  const rows = db.getAllSync<{ id: number; raw: string }>(
+    `SELECT id, raw FROM txns WHERE source IN ('sms', 'notif') AND raw IS NOT NULL AND note = ''`,
+  );
+  for (const r of rows) {
+    if (!looksLikeSpam(r.raw)) continue;
+    db.runSync(`INSERT INTO dismissed (hash, raw, amount, type, ts) SELECT hash, raw, amount, type, ts FROM txns WHERE id = ?`, r.id);
+    db.runSync('DELETE FROM txns WHERE id = ?', r.id);
+  }
+  db.runSync(`INSERT OR REPLACE INTO kv (k, v) VALUES ('cleanup.spam.v1', 'true')`);
+}
 
 // ---------- key/value settings ----------
 export function getKV<T>(k: string, fallback: T): T {
@@ -86,25 +108,28 @@ export function saveRule(merchant: string, category: CategoryId, excluded: numbe
  * so match on amount and direction within 5 minutes.
  */
 function nearDuplicate(t: NewTxn): boolean {
-  const row = db.getFirstSync<{ id: number }>(
-    `SELECT id FROM txns WHERE source != 'manual' AND amount = ? AND type = ? AND (
+  // The same rule for payments still listed and ones the user deleted.
+  const match = `amount = ? AND type = ? AND (
        ABS(ts - ?) < 300000
        -- The exact same message text again within 3 days: an SMS and its notification copy stamped with
        -- different clocks, or an old notification re-posted. Bank texts carry a ref/date, so real repeats don't match.
        OR (raw = ? AND ABS(ts - ?) < 259200000)
-     ) LIMIT 1`,
-    t.amount,
-    t.type,
-    t.ts,
-    t.raw ?? '',
-    t.ts,
+     )`;
+  const args = [t.amount, t.type, t.ts, t.raw ?? '', t.ts];
+  const row = db.getFirstSync<{ id: number }>(
+    `SELECT id FROM (SELECT id, COALESCE(orig_amount, amount) AS amount, type, ts, raw FROM txns WHERE source != 'manual')
+     WHERE ${match} LIMIT 1`,
+    ...args,
   );
-  return !!row;
+  if (row) return true;
+  return !!db.getFirstSync(`SELECT 1 FROM dismissed WHERE ${match} LIMIT 1`, ...args);
 }
 
 /** Returns the new id, or null when it was a duplicate. */
 export function insertTxn(t: NewTxn): number | null {
-  if (t.hash && db.getFirstSync('SELECT id FROM txns WHERE hash = ?', t.hash)) return null;
+  if (t.hash && db.getFirstSync('SELECT id FROM txns WHERE hash = ? UNION ALL SELECT 1 FROM dismissed WHERE hash = ?', t.hash, t.hash)) {
+    return null;
+  }
   if (t.source !== 'manual' && nearDuplicate(t)) return null;
   const rule = ruleFor(t.merchant);
   const category = rule?.category ?? t.category;
@@ -132,11 +157,19 @@ export function insertTxn(t: NewTxn): number | null {
 export function updateTxn(id: number, patch: Partial<Omit<Txn, 'id'>>) {
   const keys = Object.keys(patch) as (keyof typeof patch)[];
   if (!keys.length) return;
+  // Remember what the bank said before the first edit, so a second copy of the same alert still matches.
+  if (patch.amount !== undefined) db.runSync('UPDATE txns SET orig_amount = amount WHERE id = ? AND orig_amount IS NULL AND amount != ?', id, patch.amount);
   const sets = keys.map((k) => `${k} = ?`).join(', ');
   db.runSync(`UPDATE txns SET ${sets} WHERE id = ?`, ...keys.map((k) => patch[k] as SQLite.SQLiteBindValue), id);
 }
 
 export function deleteTxn(id: number) {
+  // Leave a marker for auto-imported ones, or the next inbox read would log them again.
+  db.runSync(
+    `INSERT INTO dismissed (hash, raw, amount, type, ts)
+     SELECT hash, raw, COALESCE(orig_amount, amount), type, ts FROM txns WHERE id = ? AND source != 'manual'`,
+    id,
+  );
   db.runSync('DELETE FROM txns WHERE id = ?', id);
 }
 
@@ -153,5 +186,5 @@ export function allTxns(): Txn[] {
 }
 
 export function wipeAll() {
-  db.execSync('DELETE FROM txns; DELETE FROM merchant_rules; DELETE FROM kv;');
+  db.execSync('DELETE FROM txns; DELETE FROM merchant_rules; DELETE FROM kv; DELETE FROM dismissed;');
 }

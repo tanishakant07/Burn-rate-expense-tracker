@@ -130,7 +130,7 @@ object Paisa {
 
   /** Shared path for every incoming message: running total, instant ping, hand-off to the app. */
   fun handleIncoming(ctx: Context, sender: String, body: String, date: Long, kind: String, chat: Boolean) {
-    val hit = QuickParse.debit(sender, body, requireBankSignal = chat)
+    val hit = QuickParse.debit(sender, body, trusted = kind == "notif" && !chat)
     if (hit != null && !seenRecently(ctx, hit.first, date)) {
       addSpend(ctx, hit.first)
       if (snapshot(ctx).optBoolean("txnAlertsOn", true)) postTxn(ctx, hit.first, hit.second)

@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSms } from './parser.ts';
+import { looksLikeSpam, parseSms } from './parser.ts';
 
 type Case = [string, string, Partial<{ amount: number; type: string; merchant: RegExp; category: string; account: string; bank: string }> | null];
 
@@ -100,7 +100,7 @@ const upiNotifs: NCase[] = [
 ];
 for (const [app, text, want] of upiNotifs) {
   test(`notification ${app}: ${text.slice(0, 40)}`, () => {
-    const got = parseSms(text, app, '2026-12-20');
+    const got = parseSms(text, app, '2026-12-20', { from: 'app' });
     if (want === null) return assert.equal(got, null, JSON.stringify(got));
     if (!got) return assert.fail('expected a transaction');
     if (want.amount !== undefined) assert.equal(got.amount, want.amount);
@@ -111,7 +111,7 @@ for (const [app, text, want] of upiNotifs) {
 }
 
 test('chat-app notifications need a bank signal', () => {
-  const opts = { requireBankSignal: true };
+  const opts = { from: 'chat' as const };
   // A friend texting about money in Google Messages: ignored.
   assert.equal(parseSms('Bro I sent Rs 500 to you for dinner yesterday', 'Rahul', 'd', opts), null);
   // An RCS bank alert shown by Google Messages: kept.
@@ -119,4 +119,58 @@ test('chat-app notifications need a bank signal', () => {
   assert.equal(rcs?.amount, 250);
   const icici = parseSms('INR 600.00 spent using ICICI Bank Card XX4455 on 20-Dec-26 on BLINKIT.', 'ICICI Bank', 'd', opts);
   assert.equal(icici?.amount, 600);
+});
+
+// ---------- spam, ads and points: must never count ----------
+const spam: [string, string][] = [
+  ['VM-HDFCBK', '500 Reward Points have been debited from your HDFC Bank Credit Card XX1234 towards redemption. Balance points: 1,200'],
+  ['AX-AMEXIN', '2,000 Membership Rewards points debited from your account for a voucher worth Rs 500.'],
+  ['JD-FLPKRT', '100 SuperCoins credited to your account! Use them on your next purchase.'],
+  ['VM-DREAM11', 'Rs 50 bonus credited to your Dream11 wallet. Join a contest now!'],
+  ['AD-SWIGGY', 'Payment of Rs 350 received for your order #12345. Enjoy your meal!'],
+  ['VK-AIRTEL', 'Recharge of Rs 299 successful for 98XXXXXX10. Txn ID 1234567890. Validity 28 days.'],
+  ['VM-MYNTRA-P', 'Rs 500 debited? No! Get Rs 500 off on your first purchase. Use code NEW500'],
+  ['BZ-AJIOIN', 'Flat Rs 1000 off! Purchase now, sale ends tonight. T&C apply'],
+  ['VM-PAYTMB', 'Congratulations! Rs 100 cashback credited. Shop now and win up to Rs 1000.'],
+  ['VM-HDFCBK', 'Your SIP of Rs 5,000 is scheduled to be debited on 05-01-27 from A/c XX1234.'],
+  ['AD-ICICIB', 'Reminder: Rs 2,499 will be auto-debited for your Netflix mandate on 25-Dec.'],
+  ['VM-JIOPAY', 'Your Jio bill of Rs 399 has been paid successfully. Thank you!'],
+];
+for (const [sender, body] of spam) {
+  test(`spam ignored: ${sender}: ${body.slice(0, 45)}`, () => {
+    assert.equal(parseSms(body, sender, 'd'), null);
+  });
+}
+
+test('a real alert with an offer tail still counts (it has an account number)', () => {
+  const t = parseSms('Rs.2,499.00 spent on HDFC Bank Card x9876 at CROMA on 20-12-26. Convert to EMI, T&C apply. Not you? Call 18002586161', 'VM-HDFCBK', 'd');
+  assert.equal(t?.amount, 2499);
+});
+
+test('earning reward points on a real card spend still counts', () => {
+  const t = parseSms('INR 1,000.00 spent on ICICI Bank Card XX4455 at DMART on 20-Dec-26. 20 reward points earned.', 'AD-ICICIB', 'd');
+  assert.equal(t?.amount, 1000);
+});
+
+test('unknown sender counts only with a masked account number', () => {
+  assert.equal(parseSms('Rs 500 debited for your order. Thank you for shopping.', 'AD-SHOPCO', 'd'), null);
+  assert.equal(parseSms('Rs 500 debited from A/c XX1234 to SHOPCO on 20-12-26. Ref 1234567890', 'AD-NEWBNK', 'd')?.amount, 500);
+});
+
+test('promotional DLT header is ignored even from a bank', () => {
+  assert.equal(parseSms('Rs.250.00 debited from A/c XX1234. Enjoy 10% off', 'VM-HDFCBK-P', 'd'), null);
+  assert.equal(parseSms('Sent Rs.250.00 From HDFC Bank A/C *1234 To STARBUCKS On 20/12/26', 'VM-HDFCBK-S', 'd')?.amount, 250);
+});
+
+test('payment-app promos are ignored, real payments kept', () => {
+  assert.equal(parseSms('Get ₹100 cashback on your first bill payment. Pay now!', 'PhonePe', 'd', { from: 'app' }), null);
+  assert.equal(parseSms('Deal of the day: purchase at ₹499 only', 'Amazon', 'd', { from: 'app' }), null);
+  assert.equal(parseSms('Paid ₹180 to Chaayos', 'PhonePe', 'd', { from: 'app' })?.amount, 180);
+});
+
+test('looksLikeSpam: cleans old entries without touching real ones', () => {
+  assert.equal(looksLikeSpam('500 Reward Points have been debited from your account'), true);
+  assert.equal(looksLikeSpam('Rs 50 bonus credited to your wallet. Join now'), true);
+  assert.equal(looksLikeSpam('Sent Rs.250.00\nFrom HDFC Bank A/C *1234\nTo STARBUCKS'), false);
+  assert.equal(looksLikeSpam('Rs.2,499 spent on Card x9876 at CROMA. T&C apply'), false);
 });
